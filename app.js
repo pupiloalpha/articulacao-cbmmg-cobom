@@ -8,7 +8,7 @@
 // do IndexedDB são limpas, forçando o recarregamento das informações
 // atualizadas do repositório.
 // ============================================================
-const DATA_VERSION = 'v18';   // v17 (30/10/2026) – Jeferson Manini: atualização sem misturar versões (cache)
+const DATA_VERSION = 'v19';   // v17 (30/10/2026) – Jeferson Manini: atualização sem misturar versões (cache)
 
 // Variáveis de estado global compartilhadas entre módulos
 let map;

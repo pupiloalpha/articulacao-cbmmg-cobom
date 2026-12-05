@@ -17,7 +17,7 @@
 // mistura arquivos novos com antigos (nem pelo cache HTTP do GitHub Pages,
 // nem pelo cache deste service worker).
 
-const ASSET_VERSION = '18';
+const ASSET_VERSION = '19';
 const CACHE_NAME = `gis-pwa-cache-v${ASSET_VERSION}`;
 const V = `?v=${ASSET_VERSION}`;
 
