@@ -955,8 +955,14 @@ async function calculateDistancesToAllFeatures(originLat, originLng) {
     unitResults.sort((a, b) => a.distanceKm - b.distanceKm);
     hospitalResults.sort((a, b) => a.distanceKm - b.distanceKm);
 
-    const topUnits = unitResults.slice(0, 10);          // 10 unidades
-    const topHospitals = hospitalResults.slice(0, 3);  // 3 hospitais
+    // Candidatos pela linha reta; a ordem final é pela rota por vias (uma consulta OSRM).
+    distanceContainer.innerHTML = '<div class="dispatch-panel"><p style="padding:8px; font-size:12px; color:#666;">Calculando distâncias pelas vias...</p></div>';
+    const ranked = await rankByRoadDistance(originLat, originLng,
+        unitResults.slice(0, 20), hospitalResults.slice(0, 6));
+    if (reqId !== currentRouteRequestId) return;
+    const roadOk = ranked.roadOk;
+    const topUnits = ranked.units.slice(0, 10);        // 10 unidades, ordem pela rota
+    const topHospitals = ranked.hospitals.slice(0, 3); // 3 hospitais, ordem pela rota
 
     let html = '<div class="dispatch-panel">';
 
@@ -1040,7 +1046,7 @@ async function calculateDistancesToAllFeatures(originLat, originLng) {
     // Direção da rota: Unidade → Local pesquisado (a viatura sai da Unidade)
     html += `
         <div class="dispatch-section-header">
-            <span class="dispatch-section-title">${svgIcon('truck', 14)} Unidades BM mais próximas (Top 10)</span>
+            <span class="dispatch-section-title">${svgIcon('truck', 14)} Unidades BM mais próximas pela rota (Top 10)</span>
             <span class="dispatch-section-hint">clique para rota</span>
         </div>
         <div class="dispatch-units-list">`;
@@ -1051,9 +1057,11 @@ async function calculateDistancesToAllFeatures(originLat, originLng) {
         topUnits.forEach((res, i) => {
             const straightKm = res.distanceKm.toFixed(2);
             const isTop3 = i < 3;
-            const initialBadge = isTop3
-                ? `<span class="eta-badge-loading" id="eta-badge-unit-${i}">${svgIcon('clock', 11)} Calculando...</span>`
-                : `<span class="eta-badge-straight">${svgIcon('arrow-right', 11)} ${straightKm} km (reta)</span>`;
+            const initialBadge = res.route
+                ? etaReadyBadge(res.route)
+                : (isTop3 && !roadOk)
+                    ? `<span class="eta-badge-loading" id="eta-badge-unit-${i}">${svgIcon('clock', 11)} Calculando...</span>`
+                    : `<span class="eta-badge-straight">${svgIcon('arrow-right', 11)} ${straightKm} km (reta)</span>`;
 
             const safeName = escapeHtml(res.featureName);
             const safeSubtitle = escapeHtml(res.subtitle);
@@ -1103,7 +1111,11 @@ async function calculateDistancesToAllFeatures(originLat, originLng) {
         html += '<p style="padding:8px; font-size:12px; color:#666;">Nenhum hospital encontrado.</p>';
     } else {
         topHospitals.forEach((res, i) => {
-            const initialBadge = `<span class="eta-badge-loading" id="eta-badge-hosp-${i}">${svgIcon('clock', 11)} Calculando...</span>`;
+            const initialBadge = res.route
+                ? etaReadyBadge(res.route)
+                : roadOk
+                    ? `<span class="eta-badge-straight">${svgIcon('arrow-right', 11)} ${res.distanceKm.toFixed(2)} km (reta)</span>`
+                    : `<span class="eta-badge-loading" id="eta-badge-hosp-${i}">${svgIcon('clock', 11)} Calculando...</span>`;
             const hospGmapUrl = `https://www.google.com/maps/dir/?api=1&destination=${res.destination[1]},${res.destination[0]}`;
             const recHospBadge = i === 0
                 ? `<span class="dispatch-badge-rec">${svgIcon('star', 10)} RECOMENDADO</span>`
@@ -1143,9 +1155,97 @@ async function calculateDistancesToAllFeatures(originLat, originLng) {
 
     distanceContainer.innerHTML = html;
 
-    if (topUnits.length > 0 || topHospitals.length > 0) {
+    if (roadOk) {
+        markFastestRoute(topUnits, 'dispatch-unit-card', 'eta-container-unit', 'Mais rápida');
+        markFastestRoute(topHospitals, 'dispatch-hosp-card', 'eta-container-hosp', 'Mais rápido');
+    } else if (topUnits.length > 0 || topHospitals.length > 0) {
+        // Fallback (sem rede ou matriz indisponível): rotas só para as 3 primeiras
         fetchTopRoutesAsync(originLat, originLng, topUnits.slice(0, 3), topHospitals, reqId);
     }
+}
+
+// Badge de tempo/distância por rota (usado na lista já ordenada pela rota)
+function etaReadyBadge(route) {
+    const durMin = Math.max(1, Math.round(route.duration / 60));
+    const distKm = (route.distance / 1000).toFixed(1);
+    return `<span class="eta-badge-ready">${svgIcon('route', 11)} ~${durMin} min (${distKm} km)</span>`;
+}
+
+// Destaca o item de menor tempo entre os exibidos
+function markFastestRoute(list, cardPrefix, containerPrefix, label) {
+    let best = -1, bestDur = Infinity;
+    list.forEach((c, i) => {
+        if (c.route && c.route.duration < bestDur) { bestDur = c.route.duration; best = i; }
+    });
+    if (best < 0) return;
+    const card = document.getElementById(`${cardPrefix}-${best}`);
+    const box = document.getElementById(`${containerPrefix}-${best}`);
+    if (card) card.classList.add('card-best-eta');
+    if (box) {
+        const r = list[best].route;
+        const durMin = Math.max(1, Math.round(r.duration / 60));
+        const distKm = (r.distance / 1000).toFixed(1);
+        box.innerHTML = `<span class="eta-badge-best">${svgIcon('star', 11)} ${label}: ~${durMin} min (${distKm} km)</span>`;
+    }
+}
+
+// Ranking pela rota: matriz de tempo/distância do OSRM (1 chamada por lado).
+// Sem rede ou erro, devolve a ordem por linha reta com roadOk = false.
+async function rankByRoadDistance(originLat, originLng, units, hospitals) {
+    const straight = { units, hospitals, roadOk: false };
+    if (!navigator.onLine || (units.length === 0 && hospitals.length === 0)) return straight;
+
+    const profile = (typeof getNetworkProfile === 'function') ? getNetworkProfile() : {};
+    const timeoutMs = profile.osrmTimeout || 4500;
+
+    try {
+        const [u, h] = await Promise.all([
+            routeMatrix(units, originLat, originLng, true, timeoutMs),      // Unidade → origem
+            routeMatrix(hospitals, originLat, originLng, false, timeoutMs)  // origem → Hospital
+        ]);
+        const hasAny = u.some(c => c.route) || h.some(c => c.route);
+        if (!hasAny) return straight;
+
+        // Com rota: por distância da rota. Sem rota: ao final, por linha reta.
+        const sortByRoad = list => [
+            ...list.filter(c => c.route).sort((a, b) => a.route.distance - b.route.distance),
+            ...list.filter(c => !c.route)
+        ];
+        return { units: sortByRoad(u), hospitals: sortByRoad(h), roadOk: true };
+    } catch (_) {
+        return straight;
+    }
+}
+
+async function routeMatrix(list, originLat, originLng, toOrigin, timeoutMs) {
+    if (!list.length) return [];
+    const pts = list.map(c => c.destination);   // [lng, lat]
+    const origin = [originLng, originLat];
+    const coords = toOrigin ? [...pts, origin] : [origin, ...pts];
+    const sources = toOrigin ? pts.map((_, i) => i) : [0];
+    const destinations = toOrigin ? [pts.length] : pts.map((_, i) => i + 1);
+    const coordStr = coords.map(c => `${c[0]},${c[1]}`).join(';');
+    const url = `https://router.project-osrm.org/table/v1/driving/${coordStr}` +
+                `?sources=${sources.join(';')}&destinations=${destinations.join(';')}&annotations=distance,duration`;
+
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    let data;
+    try {
+        const resp = await fetch(url, { signal: ctrl.signal });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        data = await resp.json();
+    } finally {
+        clearTimeout(timer);
+    }
+    if (!data || data.code !== 'Ok') throw new Error((data && data.code) || 'OSRM');
+
+    return list.map((c, k) => {
+        const d = toOrigin ? data.distances[k][0] : data.distances[0][k];
+        const t = toOrigin ? data.durations[k][0] : data.durations[0][k];
+        const route = (d != null && t != null) ? { distance: d, duration: t, source: 'table' } : null;
+        return { ...c, route };
+    });
 }
 
 /**
