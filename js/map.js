@@ -1206,6 +1206,23 @@ async function rankByRoadDistance(originLat, originLng, units, hospitals) {
         const hasAny = u.some(c => c.route) || h.some(c => c.route);
         if (!hasAny) return straight;
 
+        // Candidatos que a matriz não devolveu: pede a rota uma a uma (com cache),
+        // para que a ordenação pela rota valha para as unidades exibidas.
+        const fillMissing = async (list, toOrigin) => {
+            const missing = list.filter(c => !c.route).slice(0, 6);
+            await Promise.all(missing.map(async c => {
+                const [lng, lat] = c.destination;
+                try {
+                    const r = toOrigin
+                        ? await getRouteDistance(lat, lng, originLat, originLng)
+                        : await getRouteDistance(originLat, originLng, lat, lng);
+                    if (r && r.duration != null) c.route = r;
+                } catch (_) { /* segue sem rota */ }
+            }));
+            return list;
+        };
+        await Promise.all([fillMissing(u, true), fillMissing(h, false)]);
+
         // Com rota: por distância da rota. Sem rota: ao final, por linha reta.
         const sortByRoad = list => [
             ...list.filter(c => c.route).sort((a, b) => a.route.distance - b.route.distance),
